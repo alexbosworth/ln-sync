@@ -11,6 +11,7 @@ const tests = [
     },
     description: 'Derive output script for address.',
     expected: {
+      prefix: 'tb',
       script: '002016e0eb98ce332fd5ead98bb8af200034ea03027a03ba37585afeec48fe320492',
     },
   },
@@ -20,6 +21,7 @@ const tests = [
     },
     description: 'Derive output script for v1 address.',
     expected: {
+      prefix: 'tb',
       script: '5120000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433',
     },
   },

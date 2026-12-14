@@ -5,21 +5,24 @@ const asyncAuto = require('async/auto');
 const asyncRetry = require('async/retry');
 const {getChannel} = require('ln-service');
 const {getChannels} = require('ln-service');
-const {openChannel} = require('ln-service');
 const {spawnLightningCluster} = require('ln-docker-daemons');
 
 const {updateChannelFee} = require('./../../');
 
 const capacity = 1e6;
 const interval = 10;
-const maturityBlocks = 100;
 const size = 2;
 const times = 2000;
 
 return test('Update a channel fee', async () => {
-  const {kill, nodes} = await spawnLightningCluster({size});
+  // Control opens a channel to the target
+  const {channels, kill, nodes} = await spawnLightningCluster({
+    capacity,
+    size,
+  });
 
-  const [{generate, id, lnd}, target] = nodes;
+  const [channelOpen] = channels;
+  const [, target] = nodes;
 
   const expected = {
     base_fee_mtokens: '2000',
@@ -34,24 +37,8 @@ return test('Update a channel fee', async () => {
   };
 
   try {
-    // Make some coins
-    await generate({count: maturityBlocks});
-    await target.generate({count: maturityBlocks});
-
-    // Make a channel with the target
-    const channelOpen = await openChannel({
-      lnd,
-      local_tokens: capacity,
-      partner_public_key: target.id,
-      partner_socket: target.socket,
-    });
-
     // Update the channel with a new routing fee
     await asyncRetry({interval, times}, async () => {
-      // The channel has to be confirmed
-      await generate({});
-      await target.generate({});
-
       // Set the channel fees
       await updateChannelFee({
         base_fee_mtokens: expected.base_fee_mtokens,

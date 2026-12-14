@@ -3,14 +3,12 @@ const test = require('node:test');
 
 const {addPeer} = require('ln-service');
 const asyncRetry = require('async/retry');
-const {createChainAddress} = require('ln-service');
 const {createHodlInvoice} = require('ln-service');
 const {createInvoice} = require('ln-service');
 const {deleteForwardingReputations} = require('ln-service');
 const {getChannels} = require('ln-service');
-const {openChannel} = require('ln-service');
+const {getHeight} = require('ln-service');
 const {pay} = require('ln-service');
-const {sendToChainAddress} = require('ln-service');
 const {settleHodlInvoice} = require('ln-service');
 const {spawnLightningCluster} = require('ln-docker-daemons');
 const {subscribeToInvoice} = require('ln-service');
@@ -21,58 +19,27 @@ const capacity = 1e6;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const give = 1e5;
 const interval = 10;
-const maturityBlocks = 100;
 const size = 3;
-const targetTokens = 1e7;
 const times = 1000;
 const tokens = 100;
 
 const lnService = require('ln-service');
 
 return test('Request rules are enforced', async () => {
-  const {kill, nodes} = await spawnLightningCluster({size});
+  // Control opens a channel to target, and target opens a channel to remote
+  const {kill, nodes} = await spawnLightningCluster({
+    size,
+    channels: [{capacity, give_tokens: give}, {capacity, give_tokens: give}],
+  });
 
   const [{generate, id, lnd}, target, remote] = nodes;
 
-  try {
-    // Make some coins
-    await generate({count: maturityBlocks});
+  // Collect rule enforcement errors so a failure is not hidden by teardown
+  const errors = [];
 
+  try {
     // Peer up control and remote to help with graph search
     await addPeer({lnd, public_key: remote.id, socket: remote.socket});
-
-    // Send some coins to target
-    await sendToChainAddress({
-      lnd,
-      address: (await createChainAddress({lnd: target.lnd})).address,
-      tokens: targetTokens,
-    });
-
-    // Setup a channel between control and target
-    await asyncRetry({interval, times}, async () => {
-      await generate({});
-
-      await openChannel({
-        lnd,
-        give_tokens: give,
-        local_tokens: capacity,
-        partner_public_key: target.id,
-        partner_socket: target.socket,
-      });
-    });
-
-    // Setup a channel between target and remote
-    await asyncRetry({interval, times}, async () => {
-      await generate({});
-
-      await openChannel({
-        give_tokens: give,
-        lnd: target.lnd,
-        local_tokens: capacity,
-        partner_public_key: remote.id,
-        partner_socket: remote.socket,
-      });
-    });
 
     // A block must have appeared recently
     {
@@ -94,6 +61,7 @@ return test('Request rules are enforced', async () => {
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', rejected => rejection.push(rejected));
 
       await target.generate({});
@@ -143,14 +111,18 @@ return test('Request rules are enforced', async () => {
         });
       });
 
+      // Setup can take many blocks, so use an age that no channel has yet
+      const age = (await getHeight({lnd: target.lnd})).current_block_height;
+
       // Stop payments when channels are too new
       const sub = enforceForwardRequestRules({
         lnd: target.lnd,
-        min_activation_age: 150,
+        min_activation_age: age,
       });
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', rejected => rejection.push(rejected));
 
       // Payment will be rejected because the channels are new
@@ -226,6 +198,7 @@ return test('Request rules are enforced', async () => {
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', n => rejection.push(n.reject_reason));
 
       await generate({});
@@ -276,6 +249,7 @@ return test('Request rules are enforced', async () => {
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', rejected => rejection.push(rejected));
 
       // To create a pending payment, remote will hold the HTLC
@@ -357,6 +331,7 @@ return test('Request rules are enforced', async () => {
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', rejected => rejection.push(rejected));
 
       // Payments are rejected when not going from remote to control
@@ -434,6 +409,7 @@ return test('Request rules are enforced', async () => {
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', rejected => rejection.push(rejected));
 
       // Payment will be rejected
@@ -488,6 +464,7 @@ return test('Request rules are enforced', async () => {
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', rejected => rejection.push(rejected));
 
       // Payment will be rejected
@@ -540,6 +517,7 @@ return test('Request rules are enforced', async () => {
 
       const rejection = [];
 
+      sub.on('error', err => errors.push(err));
       sub.on('rejected', rejected => rejection.push(rejected));
 
       // Payments are rejected when going from control to remote
@@ -594,6 +572,8 @@ return test('Request rules are enforced', async () => {
         });
       });
     }
+
+    deepEqual(errors, [], 'Expected no rule enforcement errors');
   } catch (err) {
     deepEqual(err, null, 'Expected no error');
   } finally {

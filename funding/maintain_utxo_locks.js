@@ -11,6 +11,7 @@ const blockHeightBuffer = 144;
 const currentDate = () => new Date().toISOString();
 const {isArray} = Array;
 const {max} = Math;
+const {min} = Math;
 
 /** Keep input locks alive while related transaction is not yet confirmed
 
@@ -18,6 +19,7 @@ const {max} = Math;
     id: <Transaction Id Hex String>
     inputs: [{
       [lock_expires_at]: <UTXO Lock Expires At ISO 8601 Date String>
+      [lock_id]: <UTXO Lock Id Hex String>
       transaction_id: <Unspent Transaction Id Hex String>
       transaction_vout: <Unspent Transaction Output Index Number>
     }]
@@ -56,7 +58,10 @@ module.exports = ({id, inputs, interval, lnd}, cbk) => {
 
       // Wait for the transaction to become confirmed
       unlockWhenConfirmed: ['getHeight', ({getHeight}, cbk) => {
-        const after = getHeight.current_block_height - blockHeightBuffer;
+        const start = getHeight.current_block_height - blockHeightBuffer;
+
+        // A chain can be shorter than the buffer, there is no negative height
+        const after = max(start, Number());
         const locks = {};
 
         return asyncUntil(
@@ -74,40 +79,60 @@ module.exports = ({id, inputs, interval, lnd}, cbk) => {
           },
           // Lock all the inputs to extend their lock timers
           cbk => {
+            const expiring = [];
+
             return asyncEach(inputs, (input, cbk) => {
               const lock = locks[asOutpoint(input)] || {
                 lock_expires_at: input.lock_expires_at,
+                lock_id: input.lock_id,
               };
 
               const expiry = new Date(lock.lock_expires_at || currentDate());
 
-              // Wait until the lock expires
-              return setTimeout(() => {
-                return lockUtxo({
-                  lnd,
-                  id: lock.lock_id,
-                  transaction_id: input.transaction_id,
-                  transaction_vout: input.transaction_vout,
-                },
-                (err, res) => {
-                  // Exit early and ignore errors on lock attempt
-                  if (!!err) {
-                    return cbk();
-                  }
+              const isExpired = !(expiry - new Date() > Number());
 
-                  // Update the outpoint lock
-                  locks[asOutpoint(input)] = {
-                    lock_expires_at: res.expires_at,
-                    lock_id: res.id,
-                  };
+              // Exit early when a lock has no id to extend it with, a new
+              // lock is taken when it expires
+              if (!isExpired && !lock.lock_id) {
+                expiring.push(expiry);
 
-                  return cbk();
-                });
+                return cbk();
+              }
+
+              return lockUtxo({
+                lnd,
+                // An expired lock is replaced by a new lock with a new id
+                id: !isExpired ? lock.lock_id : undefined,
+                transaction_id: input.transaction_id,
+                transaction_vout: input.transaction_vout,
               },
-              max(expiry - new Date(), Number()));
+              (err, res) => {
+                // Exit early and ignore errors on lock attempt, the lock is
+                // tried again without waiting on it, so other inputs relock
+                if (!!err && !isExpired) {
+                  // LND does not extend a lock under an id that it reserves,
+                  // like the lock of a funded PSBT: it is replaced on expiry
+                  expiring.push(expiry);
+                }
+
+                if (!!err) {
+                  return cbk();
+                }
+
+                // Update the outpoint lock
+                locks[asOutpoint(input)] = {
+                  lock_expires_at: res.expires_at,
+                  lock_id: res.id,
+                };
+
+                return cbk();
+              });
             },
             () => {
-              return setTimeout(cbk, interval);
+              // Wake up early to replace a lock at the time that it expires
+              const waits = expiring.map(n => max(n - new Date(), Number()));
+
+              return setTimeout(cbk, min(interval, ...waits));
             });
           },
           // All input transactions were confirmed

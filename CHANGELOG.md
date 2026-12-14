@@ -1,5 +1,10 @@
 # Versions
 
+## 9.1.0
+
+- `maintainUtxoLocks`: Add `lock_id` to inputs to extend a lock before it
+    expires
+
 ## 9.0.0
 
 ### Breaking Changes

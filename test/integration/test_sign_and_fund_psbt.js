@@ -134,6 +134,9 @@ return test('Sign and fund a PSBT', async () => {
 
     const res = await signAndFundPsbt({lnd, utxos, psbt: base.psbt});
 
+    // LND can see a block that was mined earlier while the PSBT is signed
+    const endHeight = (await getHeight({lnd})).current_block_height;
+
     const baseTx = decodePsbt({psbt: base.psbt}).unsigned_transaction;
 
     // The signed PSBT should finalize, checking every signature in it
@@ -180,9 +183,11 @@ return test('Sign and fund a PSBT', async () => {
       'Conflict spends an input of the funding transaction'
     );
 
+    const signHeight = conflict.locktime - locktimeBuffer;
+
     deepEqual(
-      conflict.locktime,
-      startHeight + locktimeBuffer,
+      signHeight >= startHeight && signHeight <= endHeight,
+      true,
       'Conflict is timelocked'
     );
 

@@ -8,7 +8,10 @@ const {throws} = require('node:assert').strict;
 const {chanInfoResponse} = require('./../fixtures');
 const enforceRules = require('./../../monitor/enforce_forward_request_rules');
 const {getInfoResponse} = require('./../fixtures');
+const {listChannelsResponse} = require('./../fixtures');
 
+// Block hashes repeat one byte, so they read the same when reversed
+const makeHash = n => Buffer.alloc(32, n);
 const makeKey = n => Buffer.alloc(33, n).toString('hex');
 const makeChannel = height => encodeChanId({
   block_height: height,
@@ -19,7 +22,7 @@ const nowNs = () => (BigInt(Date.now()) * BigInt(1e6)).toString();
 
 const alice = makeKey(3);
 const bob = makeKey(4);
-const carol = makeKey(5);
+const carol = makeKey(0xc5);
 const me = makeKey(2);
 
 // Inbound channels with Alice
@@ -32,8 +35,15 @@ const out2 = makeChannel(103);
 const out3 = makeChannel(104);
 const out4 = makeChannel(105);
 
-// A channel that cannot be found in the graph
+// Channels that cannot be found in the graph
 const unknown = makeChannel(106);
+const other = makeChannel(107);
+
+// An alias id does not have the height that its channel confirmed at
+const alias = makeChannel(16000000);
+
+// A second forward that is sent 40 milliseconds after the first forward
+const spaced = [[in1, out1]].concat(Array(7).fill(undefined), [[in1, out1]]);
 
 // The node keys of each channel, in the order they appear in the graph
 const channelKeys = {
@@ -74,17 +84,39 @@ const makeHtlcEvent = ({id, ns, out, type}) => ({
   timestamp_ns: ns || nowNs(),
 });
 
-const makeSubscription = ({delay, emit}) => {
+const makeSubscription = ({delay, emit, err}) => {
+  const state = {};
   const sub = new EventEmitter();
 
-  sub.cancel = () => {};
-  sub.write = ({}) => {};
+  sub.cancel = () => state.is_canceled = true;
+
+  // LND calls back when a message is written to the stream, or fails to be
+  sub.write = ({}, cbk = () => {}) => {
+    state.is_write_failed = !!err;
+
+    return cbk(err);
+  };
 
   emit.forEach((data, i) => {
     return setTimeout(() => {
+      // Exit early when canceled, LND sends nothing on a canceled stream
+      if (!!state.is_canceled) {
+        return;
+      }
+
+      // A stream that failed a write is expected to be canceled
+      if (!!state.is_write_failed) {
+        throw new Error('ExpectedCancelOfStreamAfterFailedWrite');
+      }
+
       // Exit early when the subscription should emit an error
       if (data === 'error') {
         return sub.emit('error', 'err');
+      }
+
+      // Exit early when there is nothing to send at this time
+      if (!data) {
+        return;
       }
 
       return sub.emit('data', data);
@@ -96,16 +128,53 @@ const makeSubscription = ({delay, emit}) => {
 };
 
 const makeLnd = overrides => {
+  const listed = [];
+
   return {
     chain: {
       registerBlockEpochNtfn: ({}) => makeSubscription({
-        delay: 1,
-        emit: (overrides.blocks || []).map(height => {
-          return height === 'error' ? height : {hash: Buffer.alloc(32), height};
+        delay: overrides.blocks_delay || 1,
+        emit: (overrides.blocks || []).map(block => {
+          // Exit early when the subscription should emit an error
+          if (block === 'error') {
+            return block;
+          }
+
+          // A block is a height, or a height and an alternative block hash
+          const [height, fill] = [].concat(block);
+
+          return {height, hash: makeHash(fill || height)};
         }),
       }),
     },
     default: {
+      listChannels: ({}, cbk) => {
+        // Exit early when getting the channels should fail
+        if (!!overrides.is_channels_failing) {
+          return cbk('err');
+        }
+
+        listed.push({});
+
+        // The channels that are listed can be different on every request
+        const lists = overrides.channel_lists || [];
+
+        const list = lists[listed.length - 1] || overrides.channels || [];
+
+        // A channel is listed by its id and also has an alias id
+        const channels = list.map(([id, alias]) => ({
+          ...listChannelsResponse.channels[0],
+          alias_scids: [alias.number],
+          chan_id: id.number,
+        }));
+
+        // Exit early when listing the channels again takes a while
+        if (!!overrides.is_relisting_slow && listed.length > 1) {
+          return setTimeout(() => cbk(null, {channels}), 10);
+        }
+
+        return cbk(null, {channels});
+      },
       getChanInfo: ({chan_id}, cbk) => {
         // Exit early when the channel is not known
         if (!channelKeys[chan_id]) {
@@ -128,7 +197,21 @@ const makeLnd = overrides => {
         }
 
         // The local node is one of the nodes in every channel
-        const info = {...getInfoResponse, identity_pubkey: me};
+        const info = {
+          ...getInfoResponse,
+          block_hash: makeHash(getInfoResponse.block_height).toString('hex'),
+          identity_pubkey: me,
+        };
+
+        // A block header can have a time that is an hour ahead of the clock
+        if (!!overrides.is_header_ahead) {
+          info.best_header_timestamp = Math.round(Date.now() / 1e3) + 3600;
+        }
+
+        // Exit early when the wallet info takes a while to return
+        if (!!overrides.is_info_slow) {
+          return setTimeout(() => cbk(null, info), 20);
+        }
 
         return cbk(null, info);
       },
@@ -137,8 +220,9 @@ const makeLnd = overrides => {
       htlcInterceptor: ({}) => makeSubscription({
         delay: 50,
         emit: (overrides.requests || [[in1, out1]]).map(n => {
-          return n === 'error' ? n : makeForwardRequest(n);
+          return !n || n === 'error' ? n : makeForwardRequest(n);
         }),
+        err: !!overrides.is_write_failing ? 'err' : undefined,
       }),
       subscribeHtlcEvents: ({}) => makeSubscription({
         delay: 1,
@@ -167,6 +251,12 @@ const rejected = ([inbound, outbound], reason) => ({
 });
 
 const pair = {inbound_peer: alice, outbound_peer: bob};
+
+const writeErr = [
+  503,
+  'UnexpectedErrorWritingForwardResolution',
+  {err: 'err'},
+];
 
 const pendingHtlcs = [
   {id: '1', type: 'SEND'},
@@ -208,6 +298,36 @@ const tests = [
     args: makeArgs({lnd: undefined}),
     description: 'An lnd object is required to enforce forward rules',
     error: 'ExpectedLndToEnforceForwardRequestRules',
+  },
+  {
+    args: makeArgs({only_disallow: [{inbound_peer: alice}]}),
+    description: 'A pair is expected to have both peer public keys',
+    error: 'ExpectedPeerPublicKeysInForwardRequestRulePairs',
+  },
+  {
+    args: makeArgs({stop_channels: in1.channel}),
+    description: 'A stop channels list is expected to be an array',
+    error: 'ExpectedArrayOfStopChannelsToEnforceForwardRules',
+  },
+  {
+    args: makeArgs({stop_channels: [in1.number]}),
+    description: 'Stop channels are expected to be standard format ids',
+    error: 'ExpectedStandardFormatChannelIdsInStopChannels',
+  },
+  {
+    args: makeArgs({max_new_pending_per_hour: NaN}),
+    description: 'A max new pending per hour is expected to be a number',
+    error: 'ExpectedMaxNewPendingPerHourNumberToEnforceRules',
+  },
+  {
+    args: makeArgs({max_seconds_since_last_block: '60'}),
+    description: 'A max seconds since last block is expected to be a number',
+    error: 'ExpectedMaxSecondsSinceLastBlockNumberToEnforceRules',
+  },
+  {
+    args: makeArgs({min_activation_age: -1}),
+    description: 'A min activation age is expected to not be negative',
+    error: 'ExpectedMinActivationAgeNumberToEnforceForwardRules',
   },
   {
     args: makeArgs({}),
@@ -261,6 +381,97 @@ const tests = [
     expected: [],
   },
   {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [getInfoResponse.block_height],
+        blocks_delay: 52,
+        requests: [[in1, out1], [in1, out1]],
+      }),
+      max_seconds_since_last_block: 60,
+    }),
+    description: 'The current tip sent on subscribing is not a new block',
+    expected: [
+      rejected([in1, out1], 'LastBlockReceivedTooLongAgo'),
+      rejected([in1, out1], 'LastBlockReceivedTooLongAgo'),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [
+          getInfoResponse.block_height,
+          [getInfoResponse.block_height, 9],
+        ],
+      }),
+      max_seconds_since_last_block: 60,
+    }),
+    description: 'A different block at the height of the tip is a new block',
+    expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({is_header_ahead: true, requests: spaced}),
+      max_seconds_since_last_block: 0.02,
+    }),
+    description: 'A block header time ahead of the clock is not trusted',
+    expected: [rejected([in1, out1], 'LastBlockReceivedTooLongAgo')],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [200, 201],
+        blocks_delay: 52,
+        is_info_slow: true,
+      }),
+      max_seconds_since_last_block: 60,
+    }),
+    description: 'A late wallet info result does not replace a newer block',
+    expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({blocks: [200, 201], is_info_slow: true}),
+      max_seconds_since_last_block: 60,
+    }),
+    description: 'A new block during the wallet info lookup is the latest',
+    expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        is_write_failing: true,
+        requests: [[in1, out1], [in1, out1]],
+      }),
+    }),
+    description: 'A failure to accept a forward is emitted',
+    expected: [
+      {error: [503, 'FailedToAcceptForwardRequest', {err: writeErr}]},
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        is_write_failing: true,
+        requests: [[in1, out1], [in1, out1]],
+      }),
+      max_new_pending_per_hour: 0,
+    }),
+    description: 'A failure to reject a forward is emitted',
+    expected: [
+      {error: [503, 'FailedToRejectForwardRequest', {err: writeErr}]},
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({is_info_slow: true, requests: [[in1, out1], 'error']}),
+      only_allow: [pair],
+    }),
+    description: 'A forward that is held when the requests end is not emitted',
+    expected: [
+      {error: [503, 'UnexpectedErrorInForwardInterceptor', {err: 'err'}]},
+    ],
+  },
+  {
     args: makeArgs({lnd: makeLnd({requests: ['error']})}),
     description: 'A forward requests subscription error is emitted',
     expected: [
@@ -281,6 +492,83 @@ const tests = [
     expected: [
       rejected([in1, out1], 'OutboundChannelDeniedDueToStopList'),
       rejected([in1, out1], 'OutboundChannelDeniedDueToStopList'),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        channels: [[out4, out3], [in1, in2]],
+        requests: [[in1, out4], [in1, out4]],
+      }),
+      stop_channels: [in2.channel],
+    }),
+    description: 'A forward is rejected when inbound has a stopped other id',
+    expected: [
+      rejected([in1, out4], 'InboundChannelDeniedDueToStopList'),
+      rejected([in1, out4], 'InboundChannelDeniedDueToStopList'),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        channels: [[out1, unknown]],
+        requests: [[in1, out1], [in1, out4], [in1, unknown]],
+      }),
+      stop_channels: [unknown.channel],
+    }),
+    description: 'A stop channel alias that is not in the graph is resolved',
+    expected: [
+      rejected([in1, out1], 'OutboundChannelDeniedDueToStopList'),
+      rejected([in1, unknown], 'OutboundChannelDeniedDueToStopList'),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        channel_lists: [[[in1, in2]], [[in1, in2], [out4, unknown]]],
+        requests: [[in1, unknown], [in1, other]],
+      }),
+      stop_channels: [out1.channel],
+    }),
+    description: 'Channels are listed again for a new outbound channel alias',
+    expected: [
+      rejected(
+        [in1, other],
+        'FailedToFindChannelDetailsForReferencedStopChannel'
+      ),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        channel_lists: [[[in1, in2]], [[in1, in2], [out4, unknown]]],
+        is_relisting_slow: true,
+        requests: [[in1, in2], [in1, unknown], [in1, unknown]],
+      }),
+      stop_channels: [out1.channel],
+    }),
+    description: 'Forwards at the same time share a listing of the channels',
+    expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({is_channels_failing: true}),
+      stop_channels: [],
+    }),
+    description: 'An empty stop list does not look up channels',
+    expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({is_channels_failing: true}),
+      stop_channels: [out4.channel],
+    }),
+    description: 'A forward is rejected when channels cannot be listed',
+    expected: [
+      rejected(
+        [in1, out1],
+        'FailedToFindChannelDetailsForReferencedStopChannel'
+      ),
     ],
   },
   {
@@ -311,6 +599,19 @@ const tests = [
   },
   {
     args: makeArgs({
+      lnd: makeLnd({requests: [[in1, out4]]}),
+      only_disallow: [{
+        inbound_peer: alice,
+        outbound_peer: carol.toUpperCase(),
+      }],
+    }),
+    description: 'A disallow list pair can have upper case public keys',
+    expected: [
+      rejected([in1, out4], 'RoutingPairSpecifiedInDenyForwardsList'),
+    ],
+  },
+  {
+    args: makeArgs({
       lnd: makeLnd({requests: [[in1, in2], [in2, in1]]}),
       only_disallow: [{inbound_peer: alice, outbound_peer: alice}],
     }),
@@ -319,6 +620,14 @@ const tests = [
       rejected([in1, in2], 'RoutingPairSpecifiedInDenyForwardsList'),
       rejected([in2, in1], 'RoutingPairSpecifiedInDenyForwardsList'),
     ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({channels: [[in1, alias]], requests: [[alias, out1]]}),
+      only_allow: [pair],
+    }),
+    description: 'A pair is matched for a channel that is known by an alias',
+    expected: [],
   },
   {
     args: makeArgs({
@@ -396,6 +705,28 @@ const tests = [
     args: makeArgs({lnd: makeLnd({blocks: [1000]}), min_activation_age: 6}),
     description: 'A forward is accepted when channels are activated',
     expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [1000],
+        channels: [[in1, alias]],
+        requests: [[alias, out1]],
+      }),
+      min_activation_age: 6,
+    }),
+    description: 'A channel known by an alias is activated by its channel id',
+    expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({blocks: [1000], is_channels_failing: true}),
+      min_activation_age: 6,
+    }),
+    description: 'A forward is rejected when channel ids cannot be listed',
+    expected: [
+      rejected([in1, out1], 'FailedToFindChannelDetailsForActivationAge'),
+    ],
   },
 ];
 

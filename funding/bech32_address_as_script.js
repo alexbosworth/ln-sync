@@ -14,6 +14,7 @@ const encodeVersion = version => 80 + version;
 
   @returns
   {
+    prefix: <Human Readable Prefix String>
     script: <Output Script Hex String>
   }
 */
@@ -26,5 +27,7 @@ module.exports = ({address}) => {
   // Bech32 addresses are a version number plus a data push
   const elements = [version, decoded.program];
 
-  return {script: scriptElementsAsScript({elements}).script};
+  const {script} = scriptElementsAsScript({elements});
+
+  return {script, prefix: decoded.prefix};
 };

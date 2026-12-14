@@ -8,24 +8,24 @@ const tests = [
   {
     args: {address: 'bc1qqurswpc8qurswpc8qurswpc8qurswpc89fe3yv'},
     description: 'A p2wpkh address is mapped to an output script',
-    expected: {script: '0014' + '07'.repeat(20)},
+    expected: {prefix: 'bc', script: '0014' + '07'.repeat(20)},
   },
   {
     args: {
       address: 'bc1pzyq3zqg3qygszygpzyq3zqg3qygszygpzyq3zqg3qygszygpzyqstwjakd',
     },
     description: 'A p2tr address is mapped to an output script',
-    expected: {script: '5120' + '1101'.repeat(16)},
+    expected: {prefix: 'bc', script: '5120' + '1101'.repeat(16)},
   },
   {
     args: {address: '1jU2ZiwRwvA6oxkbqz1opzaxWMFyovCBf'},
     description: 'A p2pkh address is mapped to an output script',
-    expected: {script: '76a914' + '08'.repeat(20) + '88ac'},
+    expected: {script: '76a914' + '08'.repeat(20) + '88ac', version: 0},
   },
   {
     args: {address: '32Wnq4482y6gaTH9vYmjaorU6iZFt2Tonc'},
     description: 'A p2sh address is mapped to an output script',
-    expected: {script: 'a914' + '09'.repeat(20) + '87'},
+    expected: {script: 'a914' + '09'.repeat(20) + '87', version: 5},
   },
   {
     args: {address: 'M8pF1tJq3CpFmSB2E2tCkobpR74zBsBDmi'},

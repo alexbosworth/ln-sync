@@ -22,13 +22,17 @@ const p2shAddressVersions = [5, 196];
 
   @returns
   {
+    [prefix]: <Bech32 Human Readable Prefix String>
     script: <Output Script Hex String>
+    [version]: <Base58 Address Version Byte Number>
   }
 */
 module.exports = ({address}) => {
   // Exit early when the address is bech32 encoded
   try {
-    return {script: bech32AddressAsScript({address}).script};
+    const {prefix, script} = bech32AddressAsScript({address});
+
+    return {prefix, script};
   } catch (err) {
     // Ignore errors, the address may be base58 encoded
   }
@@ -36,11 +40,11 @@ module.exports = ({address}) => {
   const {hash, version} = decodeBase58Address({address});
 
   if (p2pkhAddressVersions.includes(version)) {
-    return {script: bufferAsHex(p2pkhOutputScript({hash}).script)};
+    return {version, script: bufferAsHex(p2pkhOutputScript({hash}).script)};
   }
 
   if (p2shAddressVersions.includes(version)) {
-    return {script: bufferAsHex(p2shOutputScript({hash}).script)};
+    return {version, script: bufferAsHex(p2shOutputScript({hash}).script)};
   }
 
   throw new Error('UnexpectedAddressVersionToDeriveOutputScript');

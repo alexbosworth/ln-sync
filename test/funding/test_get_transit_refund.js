@@ -11,9 +11,14 @@ const p2shAddress = '32Wnq4482y6gaTH9vYmjaorU6iZFt2Tonc';
 const p2trAddress = 'bc1pzyq3zqg3qygszygpzyq3zqg3qygszygpzyq3zqg3qygszygp' +
   'zyqstwjakd';
 const publicKey = '03e15819590382a9dd878f01e2f0cbce541564eb415e43b440472d883ecd283058';
+const otherPublicKey = '02' + '11'.repeat(32);
 const refundAddress = 'bc1qqurswpc8qurswpc8qurswpc8qurswpc89fe3yv';
+const testnetP2pkhAddress = 'mgFRKcovEyMQsvSNKQxPdkCupVwxtUArXN';
+const testnetRefundAddress = 'tb1qqurswpc8qurswpc8qurswpc8qurswpc800zzll';
+const testnetTransitAddress = 'tb1qcv905k9wqeemqzj9khqhml6xxduq79qqwcw8hq';
 const transitAddress = 'bc1qcv905k9wqeemqzj9khqhml6xxduq79qqy745vn';
 const unknownVersionAddress = 'M8pF1tJq3CpFmSB2E2tCkobpR74zBsBDmi';
+const v1TransitAddress = 'bc1pcv905k9wqeemqzj9khqhml6xxduq79qq6ujny6';
 
 const makeSignerLnd = () => {
   const lnd = makeLnd({});
@@ -84,6 +89,11 @@ const tests = [
     error: [400, 'ExpectedKnownNetworkNameToGetTransitRefund'],
   },
   {
+    args: makeArgs({network: 'constructor'}),
+    description: 'An inherited property name is not a known network',
+    error: [400, 'ExpectedKnownNetworkNameToGetTransitRefund'],
+  },
+  {
     args: makeArgs({refund_address: undefined}),
     description: 'A refund address is required to get a transit refund',
     error: [400, 'ExpectedRefundAddressToGetTransitFundsRefund'],
@@ -122,6 +132,60 @@ const tests = [
     args: makeArgs({transit_address: 'address'}),
     description: 'A valid transit address is required for a refund',
     error: [400, 'ExpectedValidTransitAddressToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({refund_address: testnetRefundAddress}),
+    description: 'A bech32 refund address must be on the network',
+    error: [400, 'ExpectedNetworkRefundAddressToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({refund_address: testnetP2pkhAddress}),
+    description: 'A base58 refund address must be on the network',
+    error: [400, 'ExpectedNetworkRefundAddressToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({transit_address: testnetTransitAddress}),
+    description: 'A transit address must be on the network',
+    error: [400, 'ExpectedNetworkTransitAddressToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({transit_address: v1TransitAddress}),
+    description: 'A transit address must be a version 0 witness address',
+    error: [400, 'ExpectedP2wpkhTransitAddressToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({transit_address: p2trAddress}),
+    description: 'A transit address must pay to a public key hash',
+    error: [400, 'ExpectedValidTransitAddressToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({transit_public_key: '00'}),
+    description: 'A valid transit public key is required for a refund',
+    error: [400, 'ExpectedValidTransitPublicKeyToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({transit_public_key: publicKey + 'zz'}),
+    description: 'A transit public key must be valid for its whole length',
+    error: [400, 'ExpectedValidTransitPublicKeyToGetTransitRefund'],
+  },
+  {
+    args: makeArgs({transit_public_key: otherPublicKey}),
+    description: 'A transit public key must be the transit address key',
+    error: [400, 'ExpectedTransitKeyForTransitAddressToGetRefund'],
+  },
+  {
+    args: makeArgs({
+      network: 'btctestnet',
+      refund_address: testnetP2pkhAddress,
+      transit_address: testnetTransitAddress,
+    }),
+    description: 'A refund on another network is signed',
+    expected: {
+      refund: makeRefund({
+        script: '1976a914' + '08'.repeat(20) + '88ac',
+        tokens: 99885,
+      }),
+    },
   },
   {
     args: makeArgs({transaction_id: 'id'}),

@@ -2,6 +2,7 @@ const asyncAuto = require('async/auto');
 const asyncify = require('async/asyncify');
 const {decodeBech32Address} = require('@alexbosworth/blockchain');
 const {getChainFeeRate} = require('ln-service');
+const {hashForP2wpkh} = require('@alexbosworth/blockchain');
 const {p2pkhOutputScript} = require('@alexbosworth/blockchain');
 const {p2wpkhOutputScript} = require('@alexbosworth/blockchain');
 const {returnResult} = require('asyncjs-util');
@@ -18,10 +19,14 @@ const defaultSequence = 0;
 const defaultTxVersion = 1;
 const dustTokensPerVbyte = 3;
 const emptyScriptSig = '';
+const hexAsBuffer = hex => Buffer.from(hex, 'hex');
+const isKey = n => typeof n === 'string' && /^0[23][0-9a-f]{64}$/i.test(n);
 const isWitnessScript = script => !/^(76)?a9/.test(script);
+const {keys} = Object;
 const legacySpendVbytes = 32 + 4 + 1 + 107 + 4;
 const outputBaseVbytes = 8 + 1;
 const p2wpkhScriptBytes = 22;
+const p2wpkhVersion = 0;
 const refundTxSize = 110;
 const sigHashAll = 1;
 const sigHashAllFlag = '01';
@@ -51,9 +56,13 @@ const witnessSpendVbytes = 32 + 4 + 1 + 26 + 4;
 module.exports = (args, cbk) => {
   return new Promise((resolve, reject) => {
     return asyncAuto({
-      // Accepted networks and their bech32 address prefixes
+      // Accepted networks, their bech32 prefixes and base58 address versions
       nets: cbk => {
-        const nets = {btc: 'bc', btcregtest: 'bcrt', btctestnet: 'tb'};
+        const nets = {
+          btc: {prefix: 'bc', versions: [0, 5]},
+          btcregtest: {prefix: 'bcrt', versions: [111, 196]},
+          btctestnet: {prefix: 'tb', versions: [111, 196]},
+        };
 
         return cbk(null, nets);
       },
@@ -68,7 +77,8 @@ module.exports = (args, cbk) => {
           return cbk([400, 'ExpectedAuthenticatedLndToGetTransitRefund']);
         }
 
-        if (!nets[args.network]) {
+        // Only the names of the networks are known, not inherited properties
+        if (!keys(nets).includes(args.network)) {
           return cbk([400, 'ExpectedKnownNetworkNameToGetTransitRefund']);
         }
 
@@ -86,6 +96,11 @@ module.exports = (args, cbk) => {
 
         if (!args.transit_public_key) {
           return cbk([400, 'ExpectedTransitPublicKeyToGetTransitFundsRefund']);
+        }
+
+        // The whole key goes into the refund, so all of it has to be valid
+        if (!isKey(args.transit_public_key)) {
+          return cbk([400, 'ExpectedValidTransitPublicKeyToGetTransitRefund']);
         }
 
         if (!args.transaction_id) {
@@ -107,6 +122,22 @@ module.exports = (args, cbk) => {
           throw [400, 'ExpectedValidRefundAddressToGetTransitRefund'];
         }
       })],
+
+      // A refund to an address on another network could not be spent
+      checkRefund: ['nets', 'refundOutput', ({nets, refundOutput}, cbk) => {
+        const {prefix, versions} = nets[args.network];
+
+        // Exit early when the refund address is a bech32 network address
+        if (refundOutput.prefix === prefix) {
+          return cbk();
+        }
+
+        if (!versions.includes(refundOutput.version)) {
+          return cbk([400, 'ExpectedNetworkRefundAddressToGetTransitRefund']);
+        }
+
+        return cbk();
+      }],
 
       // Get the chain fee rate
       getRate: ['validate', ({}, cbk) => {
@@ -166,9 +197,13 @@ module.exports = (args, cbk) => {
         try {
           const address = args.transit_address;
 
-          const {program} = decodeBech32Address({address});
+          const {prefix, program, version} = decodeBech32Address({address});
 
           return {
+            prefix,
+            version,
+            // The public key hash that the transit address pays to
+            hash: bufferAsHex(program),
             // The past output script is required for calculating the signature
             output: bufferAsHex(p2wpkhOutputScript({hash: program}).script),
             // The witness script of a p2wpkh spend is the p2pkh output script
@@ -178,6 +213,35 @@ module.exports = (args, cbk) => {
           throw [400, 'ExpectedValidTransitAddressToGetTransitRefund'];
         }
       })],
+
+      // Derive the public key hash of the transit key
+      transitKey: ['validate', ({}, cbk) => {
+        const key = hexAsBuffer(args.transit_public_key);
+
+        return cbk(null, {hash: bufferAsHex(hashForP2wpkh({key}).hash)});
+      }],
+
+      // A refund is only valid when the transit key spends the transit funds
+      checkTransit: [
+        'nets',
+        'transit',
+        'transitKey',
+        ({nets, transit, transitKey}, cbk) =>
+      {
+        if (transit.prefix !== nets[args.network].prefix) {
+          return cbk([400, 'ExpectedNetworkTransitAddressToGetTransitRefund']);
+        }
+
+        if (transit.version !== p2wpkhVersion) {
+          return cbk([400, 'ExpectedP2wpkhTransitAddressToGetTransitRefund']);
+        }
+
+        if (transit.hash !== transitKey.hash) {
+          return cbk([400, 'ExpectedTransitKeyForTransitAddressToGetRefund']);
+        }
+
+        return cbk();
+      }],
 
       // The unsigned transaction is the serialized tx components
       unsigned: ['transactionToSign', asyncify(({transactionToSign}) => {
@@ -189,7 +253,13 @@ module.exports = (args, cbk) => {
       })],
 
       // Get the signature for the unsigned refund transaction
-      getSignature: ['transit', 'unsigned', ({transit, unsigned}, cbk) => {
+      getSignature: [
+        'checkRefund',
+        'checkTransit',
+        'transit',
+        'unsigned',
+        ({transit, unsigned}, cbk) =>
+      {
         return signTransaction({
           lnd: args.lnd,
           inputs: [{
