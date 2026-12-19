@@ -87,9 +87,20 @@ module.exports = ({id, inputs, interval, lnd}, cbk) => {
                 lock_id: input.lock_id,
               };
 
+              // Exit early when the lock does not expire
+              if (!!lock.is_lasting) {
+                return cbk();
+              }
+
               const expiry = new Date(lock.lock_expires_at || currentDate());
 
-              const isExpired = !(expiry - new Date() > Number());
+              // A lock under an id that has no expiry date does not expire
+              // by itself, it is kept under its id
+              const isDateless = !!lock.lock_id && !lock.lock_expires_at;
+
+              const isPast = !(expiry - new Date() > Number());
+
+              const isExpired = !isDateless && isPast;
 
               // Exit early when a lock has no id to extend it with, a new
               // lock is taken when it expires
@@ -109,7 +120,7 @@ module.exports = ({id, inputs, interval, lnd}, cbk) => {
               (err, res) => {
                 // Exit early and ignore errors on lock attempt, the lock is
                 // tried again without waiting on it, so other inputs relock
-                if (!!err && !isExpired) {
+                if (!!err && !isExpired && !isDateless) {
                   // LND does not extend a lock under an id that it reserves,
                   // like the lock of a funded PSBT: it is replaced on expiry
                   expiring.push(expiry);
@@ -121,6 +132,8 @@ module.exports = ({id, inputs, interval, lnd}, cbk) => {
 
                 // Update the outpoint lock
                 locks[asOutpoint(input)] = {
+                  // Extending a lock that has no expiry returns no date
+                  is_lasting: !res.expires_at,
                   lock_expires_at: res.expires_at,
                   lock_id: res.id,
                 };

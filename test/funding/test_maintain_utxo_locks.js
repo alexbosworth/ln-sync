@@ -8,6 +8,7 @@ const {maintainUtxoLocks} = require('./../../');
 const hexAsBuffer = hex => Buffer.from(hex, 'hex');
 const method = maintainUtxoLocks;
 const msPerDay = 1000 * 60 * 60 * 24;
+const overrideKeys = ['is_lasting', 'is_locked', 'lock_id', 'reserved_id'];
 
 const makeArgs = overrides => {
   const leased = [];
@@ -44,6 +45,11 @@ const makeArgs = overrides => {
 
     // The transaction confirms after the input is locked again
     if (!leased.length) {
+      return cbk(null, {transactions: []});
+    }
+
+    // A lock with no expiry is held for a while before the confirmation
+    if (!!overrides.is_lasting && requests.length < 6) {
       return cbk(null, {transactions: []});
     }
 
@@ -91,6 +97,11 @@ const makeArgs = overrides => {
 
     leased.push({});
 
+    // Extending a lock that has no expiry leaves it with no expiry
+    if (!!overrides.is_lasting) {
+      return cbk(null, {no_expiry: true});
+    }
+
     return cbk(null, {expiration: '1'});
   };
 
@@ -105,7 +116,7 @@ const makeArgs = overrides => {
   };
 
   Object.keys(overrides)
-    .filter(k => !['is_locked', 'lock_id', 'reserved_id'].includes(k))
+    .filter(k => !overrideKeys.includes(k))
     .forEach(k => args[k] = overrides[k]);
 
   const lockId = overrides.lock_id || overrides.reserved_id;
@@ -118,6 +129,11 @@ const makeArgs = overrides => {
   // The input is locked under the id until the lock expires
   args.inputs = args.inputs.map(input => ({
     get lock_expires_at() {
+      // Exit early when the lock has no expiry date
+      if (!!overrides.is_lasting) {
+        return undefined;
+      }
+
       return new Date(expiry()).toISOString();
     },
     lock_id: lockId,
@@ -156,6 +172,13 @@ const tests = [
   {
     args: makeArgs({lock_id: Buffer.alloc(32, 1).toString('hex')}),
     description: 'A lock that fails to extend is tried again without waiting',
+  },
+  {
+    args: makeArgs({
+      is_lasting: true,
+      lock_id: Buffer.alloc(32, 1).toString('hex'),
+    }),
+    description: 'A lock that has no expiry is kept under its id',
   },
   {
     args: makeArgs({

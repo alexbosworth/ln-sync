@@ -21,6 +21,7 @@ const isPair = n => !!n && isKey(n.inbound_peer) && isKey(n.outbound_peer);
 const isUnset = n => n === undefined || n === null;
 const {keys} = Object;
 const max = arr => Math.max(...arr);
+const min = arr => Math.min(...arr);
 const now = () => new Date().toISOString();
 const noHtlcsAllowed = 0;
 const secondsAgoDate = n => new Date(Date.now() - (1000 * n)).toISOString();
@@ -50,10 +51,15 @@ const secondsPerHour = 60 * 60;
     [stop_channels]: [<Channel Id to Stop Traffic On String>]
   }
 
+  A forward can ask for the next peer instead of an outbound channel: it has
+  an `out_public_key` and no `out_channel`. `min_activation_age` applies to
+  the oldest active channel with that peer.
+
   @event 'rejected'
   {
     in_channel: <Inbound Standard Format Channel Id String>
-    out_channel: <Requested Outbound Channel Standard Format Id String>
+    [out_channel]: <Requested Outbound Channel Standard Format Id String>
+    [out_public_key]: <Requested Outbound Peer Public Key Hex String>
     reject_reason: <Rejection Reason String>
   }
 
@@ -161,7 +167,10 @@ module.exports = args => {
     channelIds[request.in_channel] = inIds;
 
     const isListing = !!status.listing;
-    const isOutKnown = !!channelIds[out] || !!channelKeys[out];
+    const isOutChannelKnown = !!channelIds[out] || !!channelKeys[out];
+
+    // A forward to a peer has no outbound channel id to look up
+    const isOutKnown = isOutChannelKnown || !!request.out_public_key;
     const sinceRefresh = Date.now() - (status.out_refreshed_at || 0);
 
     // An unfamiliar outbound channel can be the alias of a new channel.
@@ -343,6 +352,7 @@ module.exports = args => {
       return emitter.emit('rejected', {
         in_channel: request.in_channel,
         out_channel: request.out_channel,
+        out_public_key: request.out_public_key,
         reject_reason: reason,
       });
     };
@@ -387,13 +397,20 @@ module.exports = args => {
           return reject('InboundChannelDeniedDueToStopList');
         }
 
+        const outPeer = request.out_public_key;
+
         // Make sure that the outbound channel is a known identity key pair
-        const outKeys = await getKeys(request.out_channel);
+        const outKeys = !outPeer ? await getKeys(request.out_channel) : [];
 
         // Map channels to stop into public key id pairs
         const stopPairs = await asyncMap(stopChannels, getKeys);
 
         const stopOut = outKeys.join();
+
+        // A forward to a peer can go out on a stopped channel with the peer
+        if (stopPairs.some(n => n.includes(outPeer))) {
+          return reject('OutboundChannelDeniedDueToStopList');
+        }
 
         // Since outbound is non-strict, reject any identical outbound key pair
         if (stopPairs.map(n => n.join()).includes(stopOut)) {
@@ -421,11 +438,16 @@ module.exports = args => {
         // Channels can be referenced by an alias that is not in the graph
         await loadChannelIds(request);
 
-        const [inKeys, outKeys] = await asyncMap(edges, getKeys);
+        const isPeer = n => n !== node.public_key;
+
+        // A forward to a peer has no outbound channel to get the keys of
+        const channels = edges.filter(n => !!n);
+
+        const [inKeys, outKeys] = await asyncMap(channels, getKeys);
 
         // The peer is the key that is not the local key, in can equal out
-        const inKey = inKeys.find(n => n !== node.public_key);
-        const outKey = outKeys.find(n => n !== node.public_key);
+        const inKey = inKeys.find(isPeer);
+        const outKey = request.out_public_key || outKeys.find(isPeer);
 
         // Look for this pairing in the allow/disallow list
         const isListed = !!pairs.find(rule => {
@@ -448,14 +470,35 @@ module.exports = args => {
       }
     }
 
+    const outHeights = [];
+
     // The ids of the channels are needed to tell when they confirmed
     if (!!args.min_activation_age) {
       try {
         await loadChannelIds(request);
+
+        // A forward to a peer can go out on the oldest channel with the peer
+        if (!!request.out_public_key) {
+          // Channels are not cached, a channel that closed cannot be used
+          const {channels} = await getChannels({
+            is_active: true,
+            lnd: args.lnd,
+            partner_public_key: request.out_public_key,
+          });
+
+          // A peer that has no channel has no activated channel
+          outHeights.push(min(channels.map(({id}) => {
+            return decodeChanId({channel: id}).block_height;
+          })));
+        }
       } catch (err) {
         return reject('FailedToFindChannelDetailsForActivationAge');
       }
     }
+
+    // The rules below are checked without waiting on anything, so that a
+    // forward is counted as pending before the next forward is checked and
+    // the block time is not out of date when the forward is accepted
 
     // Enforce a rule that we must have a recent block
     if (!!args.max_seconds_since_last_block) {
@@ -488,13 +531,17 @@ module.exports = args => {
       // Forwards must be confirmed before at least this block to be accepted
       const maxHeight = chain.current_block_height - args.min_activation_age;
 
+      const edges = [request.in_channel, request.out_channel];
+
       // Convert the channel ids into funding outpoint confirmation heights
-      const heights = [request.in_channel, request.out_channel].map(id => {
+      const channelHeights = edges.filter(n => !!n).map(id => {
         // An alias does not have the confirm height, the channel id has it
         const [channel] = channelIds[id] || [id];
 
         return decodeChanId({channel}).block_height;
       });
+
+      const heights = channelHeights.concat(outHeights);
 
       // Reject HTLCs when a channel involved is too new
       if (max(heights) > maxHeight) {

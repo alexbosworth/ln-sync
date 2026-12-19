@@ -6,6 +6,7 @@ const {subscribeToForwardRequests} = require('ln-service');
 
 const flatten = arr => [].concat(...arr);
 const {isArray} = Array;
+const isSameKey = (a, b) => !!a && a.toLowerCase() === b.toLowerCase();
 const stopHtlcsIntervalMs = 3000;
 
 /** Stop all HTLCs with a peer until a channel disappears
@@ -80,6 +81,11 @@ module.exports = ({id, ids, lnd, peer}, cbk) => {
 
           // Do not allow forwards outbound to the peer
           if (block.includes(request.out_channel)) {
+            return written(request.reject({}));
+          }
+
+          // Do not allow forwards that ask for the peer and not a channel
+          if (isSameKey(request.out_public_key, peer)) {
             return written(request.reject({}));
           }
 

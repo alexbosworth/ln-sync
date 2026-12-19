@@ -7,6 +7,7 @@ const {listChannelsResponse} = require('./../fixtures');
 const stopAllHtlcs = require('./../../peers/stop_all_htlcs');
 
 const peer = Buffer.alloc(33, 2).toString('hex');
+const otherPeer = Buffer.alloc(33, 3).toString('hex');
 
 // Every channel with the peer also has an alias id: 1 has 101, 2 has 102
 const aliasFor = id => (Number(id) + 100).toString();
@@ -19,7 +20,7 @@ const makeChannel = id => ({
   remote_pubkey: peer,
 });
 
-const makeForwardRequest = ({inbound, outbound}, id) => ({
+const makeForwardRequest = ({inbound, node, outbound}, id) => ({
   custom_records: {},
   incoming_amount_msat: '2000',
   incoming_circuit_key: {chan_id: inbound, htlc_id: id.toString()},
@@ -27,6 +28,7 @@ const makeForwardRequest = ({inbound, outbound}, id) => ({
   outgoing_amount_msat: '1000',
   outgoing_expiry: 100,
   outgoing_requested_chan_id: outbound,
+  outgoing_requested_node_id: !node ? undefined : Buffer.from(node, 'hex'),
   payment_hash: Buffer.alloc(32),
 });
 
@@ -61,15 +63,24 @@ const makeLnd = ({channels, delay, err, intercept, late, write}) => {
           {inbound: '9', outbound: '2'},
           {inbound: '9', outbound: '102'},
           {inbound: '8', outbound: '9'},
+          {inbound: '8', node: peer, outbound: '9'},
+          {inbound: '8', node: otherPeer, outbound: '9'},
         ];
 
         sub.cancel = () => {};
 
         // A forward with the peer is added to the channel when it is resumed
         sub.write = ({action, incoming_circuit_key}, cbk = () => {}) => {
-          const {inbound, outbound} = requests[incoming_circuit_key.htlc_id];
+          const request = requests[incoming_circuit_key.htlc_id];
 
-          const isPeer = [inbound, outbound].some(n => peerIds.includes(n));
+          const {inbound, node, outbound} = request;
+
+          // A forward can ask for the peer in place of a channel with it
+          const isPeerChannel = [inbound, outbound].some(n => {
+            return peerIds.includes(n);
+          });
+
+          const isPeer = isPeerChannel || node === peer;
 
           // Exit early when the write to the stream fails after a while
           if (!!write && !!late) {

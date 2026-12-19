@@ -41,7 +41,7 @@ test('Find confirmed output', async () => {
         output_script: utxo.output_script,
         start_height: 1,
         timeout_ms: 1000 * 10,
-        tokens: 2500000000,
+        tokens: utxo.tokens,
       });
     });
 

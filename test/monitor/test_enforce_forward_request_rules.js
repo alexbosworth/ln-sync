@@ -10,6 +10,10 @@ const enforceRules = require('./../../monitor/enforce_forward_request_rules');
 const {getInfoResponse} = require('./../fixtures');
 const {listChannelsResponse} = require('./../fixtures');
 
+// A forward asks for an outbound channel, or for the key of the next peer
+const isKey = n => typeof n === 'string';
+const keyBuffer = n => isKey(n) ? Buffer.from(n, 'hex') : undefined;
+
 // Block hashes repeat one byte, so they read the same when reversed
 const makeHash = n => Buffer.alloc(32, n);
 const makeKey = n => Buffer.alloc(33, n).toString('hex');
@@ -62,7 +66,8 @@ const makeForwardRequest = ([inbound, outbound]) => ({
   incoming_expiry: 200,
   outgoing_amount_msat: '1000',
   outgoing_expiry: 100,
-  outgoing_requested_chan_id: outbound.number,
+  outgoing_requested_chan_id: outbound.number || '0',
+  outgoing_requested_node_id: keyBuffer(outbound),
   payment_hash: Buffer.alloc(32),
 });
 
@@ -148,9 +153,14 @@ const makeLnd = overrides => {
       }),
     },
     default: {
-      listChannels: ({}, cbk) => {
+      listChannels: ({peer}, cbk) => {
         // Exit early when getting the channels should fail
         if (!!overrides.is_channels_failing) {
+          return cbk('err');
+        }
+
+        // Exit early when getting the channels with a peer should fail
+        if (!!peer && !!overrides.is_peer_channels_failing) {
           return cbk('err');
         }
 
@@ -161,12 +171,20 @@ const makeLnd = overrides => {
 
         const list = lists[listed.length - 1] || overrides.channels || [];
 
+        const [{remote_pubkey}] = listChannelsResponse.channels;
+
         // A channel is listed by its id and also has an alias id
-        const channels = list.map(([id, alias]) => ({
+        const listing = list.map(([id, alias, key]) => ({
           ...listChannelsResponse.channels[0],
           alias_scids: [alias.number],
           chan_id: id.number,
+          remote_pubkey: key || remote_pubkey,
         }));
+
+        // The channels can be asked for by the key of their peer
+        const channels = listing.filter(channel => {
+          return !peer || channel.remote_pubkey === peer.toString('hex');
+        });
 
         // Exit early when listing the channels again takes a while
         if (!!overrides.is_relisting_slow && listed.length > 1) {
@@ -246,6 +264,7 @@ const rejected = ([inbound, outbound], reason) => ({
   rejected: {
     in_channel: inbound.channel,
     out_channel: outbound.channel,
+    out_public_key: isKey(outbound) ? outbound : undefined,
     reject_reason: reason,
   },
 });
@@ -496,6 +515,14 @@ const tests = [
   },
   {
     args: makeArgs({
+      lnd: makeLnd({requests: [[in1, bob], [in1, carol]]}),
+      stop_channels: [out3.channel],
+    }),
+    description: 'A forward to a peer is rejected when the peer is stopped',
+    expected: [rejected([in1, bob], 'OutboundChannelDeniedDueToStopList')],
+  },
+  {
+    args: makeArgs({
       lnd: makeLnd({
         channels: [[out4, out3], [in1, in2]],
         requests: [[in1, out4], [in1, out4]],
@@ -588,6 +615,16 @@ const tests = [
     }),
     description: 'A forward is rejected when not on the allow list',
     expected: [rejected([in1, out4], 'RoutingPairNotDeclaredInOnlyAllowList')],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({requests: [[in1, bob], [in1, carol]]}),
+      only_allow: [pair],
+    }),
+    description: 'A forward to a peer is matched to the allow list',
+    expected: [
+      rejected([in1, carol], 'RoutingPairNotDeclaredInOnlyAllowList'),
+    ],
   },
   {
     args: makeArgs({
@@ -717,6 +754,87 @@ const tests = [
     }),
     description: 'A channel known by an alias is activated by its channel id',
     expected: [],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [110],
+        channels: [
+          [out4, unknown, carol],
+          [out1, other, bob],
+          [out2, alias, bob],
+        ],
+        requests: [[in1, bob], [in1, carol], [in1, alice]],
+      }),
+      min_activation_age: 6,
+    }),
+    description: 'A forward to a peer needs an activated peer channel',
+    expected: [
+      rejected([in1, carol], 'WaitingForChannelConfirmationActivation'),
+      rejected([in1, alice], 'WaitingForChannelConfirmationActivation'),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [110],
+        channel_lists: [
+          [[out1, other, bob], [out4, alias, bob]],
+          [[out1, other, bob], [out4, alias, bob]],
+          [[out4, alias, bob]],
+        ],
+        requests: [[in1, bob], [in1, bob]],
+      }),
+      min_activation_age: 6,
+    }),
+    description: 'A forward to a peer is rejected after an old channel closes',
+    expected: [
+      rejected([in1, bob], 'WaitingForChannelConfirmationActivation'),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [1000],
+        channels: [[out1, other, bob]],
+        is_relisting_slow: true,
+        requests: [[in1, bob], [in1, bob]],
+      }),
+      max_new_pending_per_hour: 1,
+      min_activation_age: 6,
+    }),
+    description: 'Forwards to a peer at the same time count as pending',
+    expected: [
+      rejected([in1, bob], 'TooManyNewPendingHtlcsInThePastHour'),
+    ],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        channels: [[out1, other, bob]],
+        is_header_ahead: true,
+        is_relisting_slow: true,
+        requests: [[in1, bob]],
+      }),
+      max_seconds_since_last_block: 0.005,
+      min_activation_age: 6,
+    }),
+    description: 'The last block is checked after peer channels are listed',
+    expected: [rejected([in1, bob], 'LastBlockReceivedTooLongAgo')],
+  },
+  {
+    args: makeArgs({
+      lnd: makeLnd({
+        blocks: [1000],
+        is_peer_channels_failing: true,
+        requests: [[in1, bob]],
+      }),
+      min_activation_age: 6,
+    }),
+    description: 'A forward is rejected when peer channels cannot be listed',
+    expected: [
+      rejected([in1, bob], 'FailedToFindChannelDetailsForActivationAge'),
+    ],
   },
   {
     args: makeArgs({

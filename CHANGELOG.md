@@ -1,5 +1,16 @@
 # Versions
 
+## 10.0.0
+
+- `enforceForwardRequestRules`: Add support for forwards that ask for the
+    next peer instead of an outbound channel, with `out_public_key` in
+    `rejected`
+- `stopAllHtlcs`: Stop forwards that ask for the peer instead of a channel
+
+### Breaking Changes
+
+- `enforceForwardRequestRules`: `out_channel` is optional in `rejected`
+
 ## 9.1.0
 
 - `maintainUtxoLocks`: Add `lock_id` to inputs to extend a lock before it
